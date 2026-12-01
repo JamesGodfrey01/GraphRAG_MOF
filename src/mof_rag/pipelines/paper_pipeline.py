@@ -77,24 +77,7 @@ class PaperPipeline:
         results = section_processor.extract()
 
 
-        # Identify references
-
-        references, results = section_processor.identify_references(results= results)
-
-        span_data_joined = section_processor.concat_span_data_types(blocks= blocks)
-
-
-        span_data = [
-            cleaned_text
-            for text in span_data_joined
-            if (cleaned_text := section_processor.remove_heading_words(text))
-        ]
-
-
-        return {"results": results,
-                "references": references,
-                "span": span_data
-        }
+        return results
 
 
 
@@ -113,18 +96,35 @@ if __name__ == "__main__":
     res = paper_pipeline.run()
 
     print("RESULTS::\n")
-    
-    experimental = next(s['paragraphs'] for s in res['results']['sections'] if s['heading'] == 'EXPERIMENTAL')
+
+    print(res.keys())
+    print()
+
+
+    experimental = [
+    section
+    for section in res.get("sections", [])
+    if (section.get("heading") or "").strip().lower() == "experimental"
+]
     print(experimental)
 
+
+
     synthesis_linker = SynthesisLinker()
-    result = []
-    for para in experimental:
-        res = synthesis_linker.run(text = para)
-        result.append(res)
+    synthesis_results = []
 
+    for section in experimental:
+        for paragraph in section.get("paragraphs") or []:
+            linked = synthesis_linker.run(text=paragraph["text"])
 
-    print(result)
+            # Keep provenance so each result can be traced back to the paper
+            synthesis_results.append({
+                "idx": paragraph["idx"],
+                "page": paragraph["page"],
+                "result": linked,
+            })
+
+    print("FINISHED PIPELINE")
 
 
 

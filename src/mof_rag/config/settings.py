@@ -12,7 +12,7 @@ class ExtractorSettings(BaseSettings):
         openai_base_url: str = "http://localhost:11434/v1"
         openai_api_key: str = "ollama"
         openai_model: str = "gemma4:e4b"
-        block_correction_prompt: bool = True
+        force_ocr: bool = True
 
 
 
