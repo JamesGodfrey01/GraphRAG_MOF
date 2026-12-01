@@ -117,7 +117,7 @@ class SynthesisLinker:
 
 
         rates = r"°C\s*/\s*min|°C\s*min-1|°C\s*min−1|°C\s*min⁻¹|K\s*/\s*min|K\s*min-1|°C\s*/\s*h|mL\s*/\s*min|mL\s*min-1|rpm"
-        units = rf"{rates}|mg|g|kg|µg|μg|mL|ml.||L|µL|μL|mmol|µmol|μmol|mol|mM|M|°C|K|bar|atm|min|h|%"
+        units = rf"{rates}|mg|g|kg|µg|μg|mL|ml\.?|L|µL|μL|mmol|mmole|mmoles|µmol|μmol|moles|mole|mol|mM|M|°C|K|bar|atm|min|h|%|°"
 
         pattern = rf"(?<![a-zA-Z0-9.)\]])([-+]?\d+(?:\.\d+)?)\s*({units})(?![a-zA-Z])"
 

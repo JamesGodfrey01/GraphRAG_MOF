@@ -1,16 +1,10 @@
+import logging
 import re
 
-from bs4 import BeautifulSoup
-
 import unicodeit
-
-from pylatexenc.latex2text import LatexNodes2Text
-
+from bs4 import BeautifulSoup
 from marker.schema import BlockTypes
-from pydantic import BaseModel
-from mof_rag.cache.cache import PaperCache
-from mof_rag.config.settings import Settings, ExtractorSettings
-import logging
+from pylatexenc.latex2text import LatexNodes2Text
 
 
 
@@ -20,9 +14,7 @@ class SectionProcessor:
         self.blocks = blocks
         self.document = document
 
-        self.latex_converter = LatexNodes2Text(
-            keep_comments = True
-        )
+        self.latex_converter = LatexNodes2Text()
 
 
 
@@ -187,7 +179,7 @@ class SectionProcessor:
             and (has_year or is_unpublished)
             and has_capitals
         ):
-            print(f"Reference detected\n\n")
+            logging.debug(f"Reference detected")
             return True
 
         else:
@@ -271,16 +263,21 @@ class SectionProcessor:
         return doc_spans
 
 
+    @staticmethod
+    def escape_percentage(text):
+
+        return re.sub(r"(?<!\\)%", r"\\%", text)
+
+
 
     def clean_text(self, text):
 
         text = self.strip_html(text= text)
-        text = self.convert_unicode(text=text)
+        text = self.convert_unicode(text= text)
+        text = self.escape_percentage(text= text)
         text = self.convert_latex(text= text)
-        text = text.strip()
-        text = text.replace("\n", '')
+        text = re.sub(r"-\s*\n\s*", "-", text)
         text = re.sub(r"\s+", " ", text).strip()
-
 
         return text
 
@@ -310,7 +307,7 @@ class SectionProcessor:
                     references.append(text_dict)
                 else:
                     kept_paragraphs.append(text_dict)
-                    
+
             section["paragraphs"] = kept_paragraphs
                     
 
@@ -389,7 +386,10 @@ class SectionProcessor:
 
 
 
-if __name__ == '__main__':  
+if __name__ == '__main__':
+    from mof_rag.cache.cache import PaperCache
+    from mof_rag.config.settings import Settings
+
     settings = Settings()
 
 
