@@ -33,8 +33,8 @@ class PaperPipeline:
         os.environ["OPENAI_TIMEOUT"] = "1000" 
 
         # Test on one file for simplicity first
-        INPUT_FILE = "/Users/jamesgodfrey/Documents/Code/knowledgegraphRAG/data/test/a-domenicano-the-crystal-structure-of-a-2-1-complex-of.pdf"
-
+        #INPUT_FILE = "/Users/jamesgodfrey/Documents/Code/knowledgegraphRAG_Setup/downloads/10.1002_anie.201204475.pdf"
+        INPUT_FILE = "/Users/jamesgodfrey/Documents/Code/knowledgegraphRAG_Setup/downloads/10.1002_chem.202005474.pdf"
 
         # Get cache or extract document
 
@@ -100,12 +100,17 @@ if __name__ == "__main__":
     print(res.keys())
     print()
 
+    for section in res.get("sections", []):
+        print(section.get("heading"))
 
+
+    # Experimental section identifier here.
+    # simple classifier?
     experimental = [
     section
     for section in res.get("sections", [])
-    if (section.get("heading") or "").strip().lower() == "experimental"
-]
+    if (section.get("heading") or "").strip().lower() == "experimental section"
+    ]
     print(experimental)
 
 

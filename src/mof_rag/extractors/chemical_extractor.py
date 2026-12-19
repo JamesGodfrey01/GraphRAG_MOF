@@ -13,6 +13,7 @@ from pydantic_ai.output import NativeOutput
 from transformers import pipeline
 
 from typing import Literal
+import textwrap
 
 
 
@@ -47,17 +48,6 @@ class SynthesisLinker:
         Water fails to be picked up by NER. do Water -> H2O
         """
 
-    
-
-        #text = """
-        #In a typical synthesis of MOF-5, Zn(NO3)2·6H2O (2.97 g, 10 mmol) and terephthalic acid (H2BDC, 0.83 g, 5 mmol) were 
-        #dissolved in a mixed solvent system of N,N-dimethylformamide (DMF, 50 mL) and distilled water (5 mL). 
-        #The resulting solution was sealed in a 100 mL Teflon-lined stainless steel autoclave and heated statically from 
-        #room temperature to 105 °C at a ramp rate of 5 °C/min, maintaining this temperature for 72 h. After cooling to 25 °C 
-        #naturally, colorless cubic crystals were filtered, washed three times with anhydrous DMF (3 x 15 mL), and subsequently 
-        #activated under dynamic vacuum at 150 °C for 12 h to yield the final porous framework (yield: 78% based on Zn).
-        #"""
-
 
         chemicals = self.ner(text)
         chemicals = self.merge_adjacent_named_entity_relationship_spans(chemicals, text)
@@ -70,6 +60,10 @@ class SynthesisLinker:
         
         acceptable_chemical_ids = set(c['id'] for c in chemicals)
         acceptable_quantities_units_ids = set(q['id'] for q in quantites_and_units)
+
+        if "{Q_" not in text_tagged or "{E_" not in text_tagged:
+            print(f"SKIPPING AGENT... \n {text_tagged}")
+            return 
         
 
         print("CALLING AGENT:")
@@ -86,6 +80,11 @@ class SynthesisLinker:
         print("\nAGENT OUTPUT:\n")
 
         print(result)
+
+        if not result.output.is_synthesis_procedure:
+            print("NOT A SYNTHESIS, discarding output")
+            return None
+
         return result
 
 
@@ -267,15 +266,14 @@ class Condition(BaseModel):
 
 
 class Product(BaseModel):
-    chemical_id : str = Field(description="Tag of the material this synthesis makes. For example 'E_0'")
-    yield_quantity_id : str | None = Field(default=None, description="Quantity tag of the reported yield, if any. For example 'Q_14'")
-
+    chemical_id : str | None = Field(description="Tag of the material this synthesis makes. For example 'E_0'")
+    yield_quantity_ids : list[str] = Field(default_factory=list, description="Quantity tags that report the yield of the product, as a percentage, mass or moles. For example ['Q_13', 'Q_14']. Empty if no yield is given")
 
 class ChemicalMeasurementsOutput(BaseModel):
-    product : Product | None = Field(default=None, description="The material this synthesis makes. None if the product is not named or tagged")
+    is_synthesis_procedure : bool = Field(description="True only if this paragraph describes how a material was made. False for characterisation, crystal data, catalysis, sorption or stability tests")
+    product : Product | None = Field(default=None, description="The material this synthesis makes and its yield. None if this is not a synthesis.")
     chemical_measurements : list[ChemicalMeasurement] = Field(default_factory= list, description= "Every chemical that takes part in the synthesis. The same chemical used in two steps appears twice.")
     conditions : list[Condition] = Field(default_factory= list, description= "Every quantity that is a condition (temperature, duration, ...) rather than a chemical amount.")
-
 
 
 
@@ -284,42 +282,60 @@ class ChemicalMeasurementsOutput(BaseModel):
 def chemical_measurement_linking_prompt():
 
     prompt = """\
-    You extract synthesis information from Metal-Organic Framework (MOF) papers.
+    You extract synthesis procedures from Metal-Organic Framework (MOF) papers.
+    You receive one paragraph at a time. Many paragraphs are not syntheses.
 
     INPUT FORMAT
     The paragraph has been pre-tagged:
     - {E_n} directly after a chemical name, e.g. "Zn(NO3)2·6H2O{E_1}"
     - {Q_n} directly after a quantity and its unit, e.g. "2.97 g{Q_0}"
 
-    OUTPUT IDS
-    - Every chemical_id must be an E tag exactly as written, e.g. "E_1".
-    - Every quantity ID must be a Q tag exactly as written, e.g. "Q_0".
-    - Never write chemical names, units or numbers in ID fields.
-    - Never invent an ID that is not in the paragraph.
+    STEP 1: IS THIS A SYNTHESIS?
+    Set is_synthesis_procedure to true only if the paragraph describes how a
+    material was made: reagents combined, then heated, stirred or reacted, and
+    usually a product collected.
+    Set it to false for everything else, including:
+    - characterisation (FTIR, NMR, PXRD, elemental analysis, crystal data)
+    - catalysis, kinetics, sorption or sensing experiments
+    - stability tests (soaking or heating an already-made material)
+    If false, set product to null and leave chemical_measurements and conditions
+    empty. Stop there.
 
-    TASK
-    Put every quantity tag into exactly one of these:
-    1. An amount of a chemical -> add it to that chemical's quantity_ids.
+    STEP 2: SORT EVERY QUANTITY
+    Put each Q tag in exactly one place:
+    1. An amount of a chemical -> that chemical's quantity_ids.
     2. A condition of a step (temperature, duration, ramp_rate, pressure,
-       stirring_speed, vessel_volume) -> add it to conditions.
-    3. The yield of the product -> product.yield_quantity_id.
-    4. Neither -> leave it out.
-    Each quantity ID may be used at most once.
+       stirring_speed, vessel_volume) -> conditions.
+    3. A yield of the product, as a percentage, mass or moles ->
+       product.yield_quantity_ids. If both a mass and a percentage are given,
+       include both.
+    4. Anything else (characterisation values, elemental analysis percentages)
+       -> leave it out.
+    Each Q tag may be used at most once.
+
+    OUTPUT IDS
+    - chemical_id must be an E tag exactly as written, e.g. "E_1".
+    - Quantity IDs must be Q tags exactly as written, e.g. "Q_0".
+    - Never write chemical names, units or numbers in ID fields.
+    - Never use an ID that is not in the paragraph.
 
     PRODUCT
-    - The material being synthesised (e.g. "MOF-5", "ZIF-8") goes in product,
-      NOT in chemical_measurements.
-    - If the product has no tag, set product to null.
+    - The material made in THIS paragraph (e.g. "MOF-5", "PCN-222") goes in
+      product, not in chemical_measurements.
+    - If the product has no tag, set product.chemical_id to null but still
+      record any yield.
 
     CHEMICALS
-    - Include a chemical only if it is added or used during the synthesis.
-    - Leave out vessel materials (e.g. "Teflon") and chemicals only mentioned in
-      passing (e.g. "yield based on Zn").
+    - Include a chemical only if it is added or used in the procedure.
+    - Leave out vessel materials (e.g. "Teflon", "Pyrex"), elements listed in
+      elemental analysis, and chemicals mentioned in passing
+      (e.g. "yield based on Zn").
     - If a chemical is named and then abbreviated in brackets, e.g.
-      "terephthalic acid{E_2} (H2BDC{E_3}", use only the first ID (E_2).
-    - If the same chemical is used in two steps (e.g. DMF as the reaction solvent
-      and again for washing), list it twice, once per step.
-    - A chemical with no amount in the text gets an empty quantity_ids list.
+      "terephthalic acid{E_2} (H2BDC{E_3}, 0.83 g{Q_1})", use only the full
+      name's ID (E_2). Quantities after the abbreviation belong to E_2.
+    - If the same chemical is used in two steps (e.g. DMF as reaction solvent and
+      again for washing), list it once per step.
+    - A chemical with no amount gets an empty quantity_ids list.
 
     LINKING QUANTITIES
     - A quantity belongs to the chemical it directly follows, usually in brackets.
@@ -327,42 +343,66 @@ def chemical_measurement_linking_prompt():
       out. Do not give it to a nearby chemical.
 
     ROLES
-    - metal_source: provides the metal ions (metal salts, oxides)
+    - metal_source: provides the metal ions (metal salts, oxides, clusters)
     - linker: the organic ligand that bridges metal centres in the framework
     - solvent: the liquid the reaction or a later step takes place in
     - modulator: acid or monotopic ligand added to control crystal growth
       (e.g. acetic acid, benzoic acid, HCl)
     - base: added to deprotonate the linker (e.g. triethylamine, NaOH)
     - additive: anything else deliberately added (surfactants, templates)
-    - other: none of the above fits
+    - other: added to the synthesis, but none of the above fits
 
-    STEPS
+    STEPS (synthesis_type)
     reaction (mixing and heating), cooling, filtering, washing,
     solvent_exchange, activation (heat or vacuum to empty the pores), other.
 
-    EXAMPLE
+    Use "other" only for a chemical or condition that clearly belongs to the
+    synthesis but fits no category. If you are unsure whether something belongs
+    to the synthesis at all, leave it out.
+
+    EXAMPLE 1 (synthesis)
     Paragraph:
     Zn(NO3)2·6H2O{E_0} (0.30 g{Q_0}) and 2-methylimidazole{E_1} (0.66 g{Q_1})
     were dissolved in methanol{E_2} (20 mL{Q_2}) and stirred at 25 °C{Q_3}
-    for 24 h{Q_4} to give ZIF-8{E_3}.
+    for 24 h{Q_4}. The white solid was washed with methanol{E_3} and dried to
+    give ZIF-8{E_4} (0.21 g{Q_5}, 65%{Q_6} yield).
 
     Output:
-    {"product": {"chemical_id": "E_3", "yield_quantity_id": null},
+    {"is_synthesis_procedure": true,
+     "product": {"chemical_id": "E_4", "yield_quantity_ids": ["Q_5", "Q_6"]},
      "chemical_measurements": [
        {"chemical_id": "E_0", "quantity_ids": ["Q_0"], "role": "metal_source", "synthesis_type": "reaction"},
        {"chemical_id": "E_1", "quantity_ids": ["Q_1"], "role": "linker", "synthesis_type": "reaction"},
-       {"chemical_id": "E_2", "quantity_ids": ["Q_2"], "role": "solvent", "synthesis_type": "reaction"}],
+       {"chemical_id": "E_2", "quantity_ids": ["Q_2"], "role": "solvent", "synthesis_type": "reaction"},
+       {"chemical_id": "E_3", "quantity_ids": [], "role": "solvent", "synthesis_type": "washing"}],
      "conditions": [
        {"quantity_id": "Q_3", "condition_type": "temperature", "synthesis_type": "reaction"},
        {"quantity_id": "Q_4", "condition_type": "duration", "synthesis_type": "reaction"}]}
 
-    If something is genuinely unclear, choose "other" rather than guessing.
+    EXAMPLE 2 (not a synthesis)
+    Paragraph:
+    ZIF-8{E_0} (20 mg{Q_0}) was soaked in water{E_1} (5 mL{Q_1}) at 100 °C{Q_2}
+    for 7 days. The PXRD pattern was unchanged.
+
+    Output:
+    {"is_synthesis_procedure": false,
+     "product": null,
+     "chemical_measurements": [],
+     "conditions": []}
     """
 
-    return prompt
+    return textwrap.dedent(prompt)
 
 
 
 if __name__ == "__main__":
+    text = """
+        In a typical synthesis of MOF-5, Zn(NO3)2·6H2O (2.97 g, 10 mmol) and terephthalic acid (H2BDC, 0.83 g, 5 mmol) were 
+        dissolved in a mixed solvent system of N,N-dimethylformamide (DMF, 50 mL) and distilled water (5 mL). 
+        The resulting solution was sealed in a 100 mL Teflon-lined stainless steel autoclave and heated statically from 
+        room temperature to 105 °C at a ramp rate of 5 °C/min, maintaining this temperature for 72 h. After cooling to 25 °C 
+        naturally, colorless cubic crystals were filtered, washed three times with anhydrous DMF (3 x 15 mL), and subsequently 
+        activated under dynamic vacuum at 150 °C for 12 h to yield the final porous framework (yield: 78% based on Zn).
+        """
     sl = SynthesisLinker()
-    sl.run()
+    sl.run(text)

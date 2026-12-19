@@ -9,12 +9,10 @@ class ExtractorSettings(BaseSettings):
         output_format: str = "json"
         use_llm: bool = True
         llm_service: str = "marker.services.openai.OpenAIService"
-        openai_base_url: str = "http://localhost:11434/v1"
+        openai_base_url: str = "http://localhost:11434"
         openai_api_key: str = "ollama"
         openai_model: str = "gemma4:e4b"
         force_ocr: bool = True
-
-
 
 
 
