@@ -1,0 +1,3 @@
+FROM qwen3.6
+PARAMETER num_predict 1024
+PARAMETER num_ctx 8192

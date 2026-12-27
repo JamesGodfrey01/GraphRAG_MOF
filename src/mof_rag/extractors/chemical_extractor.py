@@ -3,13 +3,18 @@ import re
 
 from dataclasses import dataclass
 
+from functools import lru_cache
+
 from pydantic import BaseModel, Field
 
 from pydantic_ai import Agent
 from pydantic_ai.models.ollama import OllamaModel
 from pydantic_ai.providers.ollama import OllamaProvider
+from pydantic_ai.capabilities import Thinking
 from pydantic_ai.output import NativeOutput
 
+from pymatgen.core import Composition
+import pubchempy as pcp
 from transformers import pipeline
 
 from typing import Literal
@@ -31,15 +36,103 @@ class SynthesisLinker:
             device="mps"
         )
 
-        self.model = OllamaModel("qwen3.6", provider=OllamaProvider(base_url='http://localhost:11434/v1'))
+        self.model = OllamaModel("qwen-linker", provider=OllamaProvider(base_url='http://localhost:11434/v1'))
 
         self.agent = Agent(self.model, output_type=NativeOutput(ChemicalMeasurementsOutput),
+            capabilities=[Thinking(effort=False)],
             instructions=chemical_measurement_linking_prompt(),
             deps_type=LinkingDeps,
-            model_settings={"temperature": 0})
+            model_settings={"temperature": 0, "timeout": 120, "extra_body": {"reasoning_effort": "none"}})
 
 
         return
+
+
+
+    @staticmethod
+    @lru_cache(maxsize=None)
+    def name_to_formula(chemical):
+
+        compounds = pcp.get_compounds(chemical, "name")
+
+        return compounds[0].molecular_formula if compounds else None
+
+
+
+    def get_chemical_formula(self, chemicals):
+
+        for idx, chemical in enumerate(chemicals):
+            chemical_name = chemical['name']
+            chemical_formula = None
+            hydrate = None
+            print("CHEMICAL", idx)
+            print(chemical_name)
+
+
+            if re.search(pattern=r"MOF|^(?:ZIF|UiO|MIL|PCN|HKUST|NU|IRMOF)-\d+|^H?\d*L\d*$", string =chemical_name):
+                print(f"Chemical name: {chemical_name} does not contian a full formula -- skipping\n")
+                chemical['formula'] = chemical_formula
+                chemical['hydrate'] = hydrate
+                continue
+
+            elif re.search(pattern="·", string=chemical_name):
+                print("ELIF")
+                salt = chemical_name.split("·")[0]
+                hydrate = chemical_name.split("·")[1]
+
+                chemical_formula = self.name_to_formula(salt)
+
+                if chemical_formula is None:
+                    chemical_formula = salt
+
+                chemical['hydrate'] = hydrate
+
+                print("SALT", salt)
+                print("HYDRATE", hydrate)
+                print("\n")
+
+
+
+            else:
+
+                chemical_formula = self.name_to_formula(chemical_name)
+                chemical['hydrate'] = hydrate
+                print("FORMULA")
+                print(chemical)
+                print(chemical_formula)
+                print("\n")
+                
+
+            chemical['formula'] = chemical_formula
+
+        print("FINAL CHEMICALS")
+        print(chemicals)
+
+        return chemicals
+
+
+
+    @staticmethod
+    def get_metals(chemicals):
+
+        for chemical in chemicals:
+            chemical['metals'] = None            
+            formula = chemical.get('formula')
+
+            if formula is None:
+                continue                           
+
+            try:
+                elements = Composition(formula).elements
+            except ValueError:
+                continue
+
+            chemical['metals'] = [e.symbol for e in elements if getattr(e, "is_metal", False)]
+
+        return chemicals
+
+    
+    
 
 
     def run(self, text):
@@ -50,6 +143,7 @@ class SynthesisLinker:
 
 
         chemicals = self.ner(text)
+
         chemicals = self.merge_adjacent_named_entity_relationship_spans(chemicals, text)
 
         quantites_and_units = self.regex_quantity_and_unit_extractor(chemicals, text)
@@ -85,7 +179,17 @@ class SynthesisLinker:
             print("NOT A SYNTHESIS, discarding output")
             return None
 
-        return result
+
+        chemicals =self.get_chemical_formula(chemicals)
+        
+        chemicals = self.get_metals(chemicals)
+
+        return {
+            "output": result.output,
+            "chemicals": chemicals,                  
+            "quantities": quantites_and_units,       
+            "text": text,
+        }
 
 
     def insert_chemical_and_quantity_tags(self, chemicals, quantities_and_units, text):
@@ -107,8 +211,6 @@ class SynthesisLinker:
 
 
 
-
-
     def regex_quantity_and_unit_extractor(self, chemicals, text):
 
         # Mask the chemicals based on the chemicals[['start','end']]
@@ -116,9 +218,15 @@ class SynthesisLinker:
 
 
         rates = r"°C\s*/\s*min|°C\s*min-1|°C\s*min−1|°C\s*min⁻¹|K\s*/\s*min|K\s*min-1|°C\s*/\s*h|mL\s*/\s*min|mL\s*min-1|rpm"
-        units = rf"{rates}|mg|g|kg|µg|μg|mL|ml\.?|L|µL|μL|mmol|mmole|mmoles|µmol|μmol|moles|mole|mol|mM|M|°C|K|bar|atm|min|h|%|°"
+        units = rf"{rates}|mg|g|kg|µg|μg|mL|ml\.?|L|µL|μL|mmol|mmole|mmoles|µmol|μmol|moles|mole|mol|mM|M|°C|K|bar|atm|min|hours|hour|h|%|°|days|day"
 
-        pattern = rf"(?<![a-zA-Z0-9.)\]])([-+]?\d+(?:\.\d+)?)\s*({units})(?![a-zA-Z])"
+        number = r"\d+(?:\.\d+)?"
+
+        pattern = (
+            r"(?<![a-zA-Z0-9.)\]])"
+            rf"(?:(?P<low>{number})\s*[-–−]\s*)?"
+            rf"(?P<value>[-+]?{number})\s*(?P<unit>{units})(?![a-zA-Z])"
+        )
 
         found_units = re.finditer(pattern, text_masked_of_chemicals)
 
@@ -127,8 +235,9 @@ class SynthesisLinker:
         for idx, q in enumerate(found_units):
 
             _quant = {
-                'value': float(q.group(1)),
-                'unit': q.group(2),
+                'value_low': float(q.group('low')) if q.group('low') is not None else None,
+                'value': float(q.group('value')),
+                'unit': q.group('unit'),
                 'start': int(q.start()),
                 'end': int(q.end()),
                 'id': "Q_" + str(idx)
@@ -171,7 +280,9 @@ class SynthesisLinker:
         concat_adj_chemicals = []
         for entity in chemicals:
 
-            if not concat_adj_chemicals or entity['start'] > concat_adj_chemicals[-1]['end']:
+            gap = text[concat_adj_chemicals[-1]['end']:entity['start']] if concat_adj_chemicals else None
+
+            if gap not in ("", "-"):
 
                 _chem = {
                     "start": entity["start"],
@@ -206,9 +317,6 @@ class SynthesisLinker:
         print(concat_adj_chemicals)
 
         return concat_adj_chemicals
-
-
-
 
 
 
@@ -389,6 +497,14 @@ def chemical_measurement_linking_prompt():
      "product": null,
      "chemical_measurements": [],
      "conditions": []}
+
+
+    - A paragraph may start with the product's formula followed by its name,
+    e.g. "[[Co1.25(HL)0.5(H2O)]n (Co-MOF{E_9}):". Tags inside that formula
+    are parts of the product, not reagents. Ignore them. The name after the
+    formula (E_9) is the product.
+    - Ignore tags on single characters, subscripts or fragments such as "₀",
+    "L" or "M₃-O".
     """
 
     return textwrap.dedent(prompt)
