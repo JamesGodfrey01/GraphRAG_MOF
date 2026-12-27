@@ -1,10 +1,21 @@
 import logging
 import re
+import statistics as stats
+import string
 
 import unicodeit
 from bs4 import BeautifulSoup
 from marker.schema import BlockTypes
 from pylatexenc.latex2text import LatexNodes2Text
+from marker.renderers.chunk import ChunkRenderer
+
+
+
+FORMULA_LABEL = re.compile(
+    r"^\s*(?P<formula>[\[{].*?[\]}]\s*[nₙ]?)\s*\(\s*(?P<name>[^()]{1,40}?)\s*\)\s*:\s*(?P<body>.+)$",
+    re.DOTALL,
+)
+
 
 
 
@@ -18,13 +29,16 @@ class SectionProcessor:
 
 
 
-    def process_blocks(self):
+    def process_blocks(self, anchor_level):
 
         sections = []
         captions = []
         tables = []
 
+        current_anchor_level_name = 'Preamble'
+
         current_section = {
+            "parent": "Preamble",
             "heading": "Preamble",
             "heading_idx": None,
             "paragraphs": []
@@ -32,6 +46,7 @@ class SectionProcessor:
         sections.append(current_section)
 
         for idx, block in enumerate(self.blocks):
+
 
             # Ignore PageHeader and PageFooter
             if block.block_type in (BlockTypes.PageHeader, BlockTypes.PageFooter):
@@ -41,12 +56,22 @@ class SectionProcessor:
 
             elif block.block_type == BlockTypes.SectionHeader:
                 heading = block.raw_text(self.document).strip()
+                heading_level = block.heading_level
 
                 if not heading:
                     logging.debug("Empty heading, continuing current section")
                     continue
 
+                # Unknown header level = 99
+                if heading_level is None:
+                    heading_level = 99
+
+                if heading_level <= anchor_level:
+                    current_anchor_level_name = heading
+
+
                 current_section = {
+                    "parent": current_anchor_level_name,
                     "heading": heading,
                     "heading_idx": idx,
                     "paragraphs": []
@@ -270,16 +295,113 @@ class SectionProcessor:
 
 
 
+    @staticmethod
+    def clean_hydrates(text):
+
+        return re.sub(r"\s*[⋅∙]\s*", "·" , string=text)
+
+
+    @staticmethod
+    def normalise_degrees(text):
+        # ^∘C, ∘ C, ºC, ° C -> °C
+        text = re.sub(pattern=r"\^?\s*[∘º°]\s*C\b", repl="°C", string=text)
+        text = text.replace("℃", "°C")
+        return text
+
+
+    @staticmethod
+    def split_formula_label(text):
+        match = FORMULA_LABEL.match(text)
+
+        if not match:
+            return None, None, text
+
+        return match.group("name"), match.group("formula"), match.group("body")
+
+
+    @staticmethod
+    def remove_comma_from_numbers(text):
+
+        return re.sub(pattern=r"(?<=\d),(?=\d{3}(?!\d))", repl="", string=text)
+
+
+    @staticmethod
+    def join_split_paragraphs(paragraphs):
+
+        joined = []
+
+        for paragraph in paragraphs:
+            previous = joined[-1] if joined else None
+
+            # Unfinished sentence, then a lowercase start = one paragraph cut by a page break
+            if previous and previous["text"][-1] not in ".!?:" and paragraph["text"][0].islower():
+                previous["text"] += " " + paragraph["text"]
+            else:
+                joined.append(paragraph)
+
+        return joined
+
+
     def clean_text(self, text):
 
         text = self.strip_html(text= text)
         text = self.convert_unicode(text= text)
         text = self.escape_percentage(text= text)
         text = self.convert_latex(text= text)
+        text = self.remove_comma_from_numbers(text=text)
+        text = self.normalise_degrees(text= text)
+        text = self.clean_hydrates(text= text)
         text = re.sub(r"-\s*\n\s*", "-", text)
         text = re.sub(r"\s+", " ", text).strip()
 
+
+        SUBSCRIPTS = str.maketrans("₀₁₂₃₄₅₆₇₈₉ₙ", "0123456789n")
+        text = text.translate(SUBSCRIPTS)   # temporary, for the experiment
+
+
         return text
+
+
+
+
+    def standardise_headings(self, heading_name):
+
+        table = str.maketrans("", "", string.punctuation + string.digits)
+        clean_heading_name = heading_name.translate(table).replace("  ", " ").strip().lower()
+
+        return clean_heading_name
+
+
+
+
+    def anchor_headings(self):
+
+        heading_anchors_heirarchy_levels = {
+            'introduction' : None,
+            'experimental': None,
+            'experimental section' : None,
+            'results': None,
+            'results and discussion' : None,
+            'conclusion' : None,
+            'acknowledgements': None
+        }
+
+        for block in self.blocks:
+
+            if block.block_type == BlockTypes.SectionHeader:
+                heading_name = block.raw_text(self.document).strip()
+
+                clean_heading_name = self.standardise_headings(heading_name)
+
+                if clean_heading_name in heading_anchors_heirarchy_levels.keys():
+                    heading_anchors_heirarchy_levels[clean_heading_name] = block.heading_level
+
+
+        vals = [v for v in heading_anchors_heirarchy_levels.values() if v is not None]
+        heading_level_anchor = stats.mode(vals)
+        print('Heading Anchor: Level', heading_level_anchor)
+
+        return int(heading_level_anchor)
 
 
 
@@ -287,8 +409,14 @@ class SectionProcessor:
     
     def extract(self):
 
+        anchor_level = self.anchor_headings()
+
         # Initial split of blocks. Useful to use html for separating into paragraphs, hence before the html clean.
-        results = self.process_blocks()
+        results = self.process_blocks(anchor_level)
+
+        for section in results.get("sections"):
+            print(f'{section["parent"]} | {section["heading"]}')
+
         references = []
 
         # Main text block
@@ -301,7 +429,14 @@ class SectionProcessor:
                 text = text_dict.get("text")
 
                 text = self.clean_text(text= text)
+
+                name, formula, body = self.split_formula_label(text=text)
+                if name:
+                    text = f"{name}: {body}"
+
                 text_dict['text'] = text
+                text_dict['formula'] = formula
+                
 
                 if self.identify_references(text= text):
                     references.append(text_dict)
@@ -364,6 +499,7 @@ class SectionProcessor:
         # Remove empty paragraphs, then sections left with nothing
         for section in sections:
             section["paragraphs"] = [p for p in section["paragraphs"] if p["text"]]
+            section["paragraphs"] = self.join_split_paragraphs(section["paragraphs"])
 
         sections = [s for s in sections if s["paragraphs"]]
 
@@ -393,7 +529,7 @@ if __name__ == '__main__':
     settings = Settings()
 
 
-    INPUT_FILE = "/Users/jamesgodfrey/Documents/Code/knowledgegraphRAG/data/test/a-domenicano-the-crystal-structure-of-a-2-1-complex-of.pdf"
+    INPUT_FILE = "/Users/jamesgodfrey/Documents/Code/knowledgegraphRAG_Setup/downloads/10.1002_chem.202005474.pdf"
     
     
     paper_cache = PaperCache(cache_dir = settings.marker_cache_dir)
