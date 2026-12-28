@@ -21,33 +21,38 @@ from typing import Literal
 import textwrap
 
 
-
 os.environ["PYDANTIC_AI_NO_BANNER"] = "1"
 
 
 class SynthesisLinker:
-    def __init__ (self):
+    def __init__(self):
 
         self.ner = pipeline(
             "ner",
             model="teman67/matscibert-chem-ner",
-            aggregation_strategy='max',
-            #ignore_labels = [],
-            device="mps"
+            aggregation_strategy="max",
+            # ignore_labels = [],
+            device="mps",
         )
 
-        self.model = OllamaModel("qwen-linker", provider=OllamaProvider(base_url='http://localhost:11434/v1'))
+        self.model = OllamaModel(
+            "qwen-linker", provider=OllamaProvider(base_url="http://localhost:11434/v1")
+        )
 
-        self.agent = Agent(self.model, output_type=NativeOutput(ChemicalMeasurementsOutput),
+        self.agent = Agent(
+            self.model,
+            output_type=NativeOutput(ChemicalMeasurementsOutput),
             capabilities=[Thinking(effort=False)],
             instructions=chemical_measurement_linking_prompt(),
             deps_type=LinkingDeps,
-            model_settings={"temperature": 0, "timeout": 120, "extra_body": {"reasoning_effort": "none"}})
-
+            model_settings={
+                "temperature": 0,
+                "timeout": 120,
+                "extra_body": {"reasoning_effort": "none"},
+            },
+        )
 
         return
-
-
 
     @staticmethod
     @lru_cache(maxsize=None)
@@ -57,22 +62,24 @@ class SynthesisLinker:
 
         return compounds[0].molecular_formula if compounds else None
 
-
-
     def get_chemical_formula(self, chemicals):
 
         for idx, chemical in enumerate(chemicals):
-            chemical_name = chemical['name']
+            chemical_name = chemical["name"]
             chemical_formula = None
             hydrate = None
             print("CHEMICAL", idx)
             print(chemical_name)
 
-
-            if re.search(pattern=r"MOF|^(?:ZIF|UiO|MIL|PCN|HKUST|NU|IRMOF)-\d+|^H?\d*L\d*$", string =chemical_name):
-                print(f"Chemical name: {chemical_name} does not contian a full formula -- skipping\n")
-                chemical['formula'] = chemical_formula
-                chemical['hydrate'] = hydrate
+            if re.search(
+                pattern=r"MOF|^(?:ZIF|UiO|MIL|PCN|HKUST|NU|IRMOF)-\d+|^H?\d*L\d*$",
+                string=chemical_name,
+            ):
+                print(
+                    f"Chemical name: {chemical_name} does not contian a full formula -- skipping\n"
+                )
+                chemical["formula"] = chemical_formula
+                chemical["hydrate"] = hydrate
                 continue
 
             elif re.search(pattern="·", string=chemical_name):
@@ -85,62 +92,52 @@ class SynthesisLinker:
                 if chemical_formula is None:
                     chemical_formula = salt
 
-                chemical['hydrate'] = hydrate
+                chemical["hydrate"] = hydrate
 
                 print("SALT", salt)
                 print("HYDRATE", hydrate)
                 print("\n")
 
-
-
             else:
-
                 chemical_formula = self.name_to_formula(chemical_name)
-                chemical['hydrate'] = hydrate
+                chemical["hydrate"] = hydrate
                 print("FORMULA")
                 print(chemical)
                 print(chemical_formula)
                 print("\n")
-                
 
-            chemical['formula'] = chemical_formula
+            chemical["formula"] = chemical_formula
 
         print("FINAL CHEMICALS")
         print(chemicals)
 
         return chemicals
 
-
-
     @staticmethod
     def get_metals(chemicals):
 
         for chemical in chemicals:
-            chemical['metals'] = None            
-            formula = chemical.get('formula')
+            chemical["metals"] = None
+            formula = chemical.get("formula")
 
             if formula is None:
-                continue                           
+                continue
 
             try:
                 elements = Composition(formula).elements
             except ValueError:
                 continue
 
-            chemical['metals'] = [e.symbol for e in elements if getattr(e, "is_metal", False)]
+            chemical["metals"] = [
+                e.symbol for e in elements if getattr(e, "is_metal", False)
+            ]
 
         return chemicals
 
-    
-    
-
-
     def run(self, text):
-
         """
         Water fails to be picked up by NER. do Water -> H2O
         """
-
 
         chemicals = self.ner(text)
 
@@ -148,17 +145,16 @@ class SynthesisLinker:
 
         quantites_and_units = self.regex_quantity_and_unit_extractor(chemicals, text)
 
+        text_tagged = self.insert_chemical_and_quantity_tags(
+            chemicals, quantites_and_units, text
+        )
 
-        text_tagged = self.insert_chemical_and_quantity_tags(chemicals, quantites_and_units, text)
-
-        
-        acceptable_chemical_ids = set(c['id'] for c in chemicals)
-        acceptable_quantities_units_ids = set(q['id'] for q in quantites_and_units)
+        acceptable_chemical_ids = set(c["id"] for c in chemicals)
+        acceptable_quantities_units_ids = set(q["id"] for q in quantites_and_units)
 
         if "{Q_" not in text_tagged or "{E_" not in text_tagged:
             print(f"SKIPPING AGENT... \n {text_tagged}")
-            return 
-        
+            return
 
         print("CALLING AGENT:")
 
@@ -170,7 +166,6 @@ class SynthesisLinker:
         print("TAGGED TEXT:")
         print(text_tagged)
 
-
         print("\nAGENT OUTPUT:\n")
 
         print(result)
@@ -179,43 +174,40 @@ class SynthesisLinker:
             print("NOT A SYNTHESIS, discarding output")
             return None
 
+        chemicals = self.get_chemical_formula(chemicals)
 
-        chemicals =self.get_chemical_formula(chemicals)
-        
         chemicals = self.get_metals(chemicals)
 
         return {
             "output": result.output,
-            "chemicals": chemicals,                  
-            "quantities": quantites_and_units,       
+            "chemicals": chemicals,
+            "quantities": quantites_and_units,
             "text": text,
         }
 
-
     def insert_chemical_and_quantity_tags(self, chemicals, quantities_and_units, text):
-
 
         merged_chemicals_and_quantities_and_units = quantities_and_units + chemicals
 
-        merged_chemicals_and_quantities_and_units_sorted_backwards = sorted(merged_chemicals_and_quantities_and_units, key=lambda x: x['end'], reverse=True)
+        merged_chemicals_and_quantities_and_units_sorted_backwards = sorted(
+            merged_chemicals_and_quantities_and_units,
+            key=lambda x: x["end"],
+            reverse=True,
+        )
 
         for i in merged_chemicals_and_quantities_and_units_sorted_backwards:
-
-            tag = '{' + str(i['id']) + '}'
-            text_left_and_entity= text[:i['end']]
-            text_right_q = text[i['end']:]
+            tag = "{" + str(i["id"]) + "}"
+            text_left_and_entity = text[: i["end"]]
+            text_right_q = text[i["end"] :]
 
             text = text_left_and_entity + tag + text_right_q
 
         return text
 
-
-
     def regex_quantity_and_unit_extractor(self, chemicals, text):
 
         # Mask the chemicals based on the chemicals[['start','end']]
         text_masked_of_chemicals = self.mask_chemicals_in_text(chemicals, text)
-
 
         rates = r"°C\s*/\s*min|°C\s*min-1|°C\s*min−1|°C\s*min⁻¹|K\s*/\s*min|K\s*min-1|°C\s*/\s*h|mL\s*/\s*min|mL\s*min-1|rpm"
         units = rf"{rates}|mg|g|kg|µg|μg|mL|ml\.?|L|µL|μL|mmol|mmole|mmoles|µmol|μmol|moles|mole|mol|mM|M|°C|K|bar|atm|min|hours|hour|h|%|°|days|day"
@@ -230,127 +222,113 @@ class SynthesisLinker:
 
         found_units = re.finditer(pattern, text_masked_of_chemicals)
 
-
         quantites_and_units = []
         for idx, q in enumerate(found_units):
-
             _quant = {
-                'value_low': float(q.group('low')) if q.group('low') is not None else None,
-                'value': float(q.group('value')),
-                'unit': q.group('unit'),
-                'start': int(q.start()),
-                'end': int(q.end()),
-                'id': "Q_" + str(idx)
+                "value_low": float(q.group("low"))
+                if q.group("low") is not None
+                else None,
+                "value": float(q.group("value")),
+                "unit": q.group("unit"),
+                "start": int(q.start()),
+                "end": int(q.end()),
+                "id": "Q_" + str(idx),
             }
 
             quantites_and_units.append(_quant)
 
-
         return quantites_and_units
-
-
 
     @staticmethod
     def mask_chemicals_in_text(chemicals, text):
-
         """
         Returns a text masked of its chemicals based on the index values.
 
         Length of the full input text is the same as the length of the output masked text
         """
 
-        reverse_sorted_chemicals = sorted(chemicals, key= lambda x: x['end'], reverse= True)
+        reverse_sorted_chemicals = sorted(
+            chemicals, key=lambda x: x["end"], reverse=True
+        )
 
         for chem in reverse_sorted_chemicals:
-            text_left = text[:chem['start']]
-            text_right = text[chem['end']:]
+            text_left = text[: chem["start"]]
+            text_right = text[chem["end"] :]
 
             text = text_left + f"{'#' * (chem['end'] - chem['start'])}" + text_right
-            
+
         return text
-
-
 
     @staticmethod
     def merge_adjacent_named_entity_relationship_spans(chemicals, text):
 
-        chemicals = sorted(chemicals, key= lambda x: x['start'])
-        #print(chemicals)
-    
+        chemicals = sorted(chemicals, key=lambda x: x["start"])
+        # print(chemicals)
+
         concat_adj_chemicals = []
         for entity in chemicals:
-
-            gap = text[concat_adj_chemicals[-1]['end']:entity['start']] if concat_adj_chemicals else None
+            gap = (
+                text[concat_adj_chemicals[-1]["end"] : entity["start"]]
+                if concat_adj_chemicals
+                else None
+            )
 
             if gap not in ("", "-"):
-
                 _chem = {
                     "start": entity["start"],
                     "end": entity["end"],
-                    "score": entity["score"]
+                    "score": entity["score"],
                 }
 
                 concat_adj_chemicals.append(_chem)
 
             else:
-
-                prev_start = concat_adj_chemicals[-1]['start']
-                prev_end= concat_adj_chemicals[-1]['end']
-                prev_score = concat_adj_chemicals[-1]['score']
+                prev_start = concat_adj_chemicals[-1]["start"]
+                prev_end = concat_adj_chemicals[-1]["end"]
+                prev_score = concat_adj_chemicals[-1]["score"]
 
                 _chem = {
                     "start": prev_start,
-                    "end": max(entity['end'], prev_end),
-                    "score": min(entity['score'], prev_score),
+                    "end": max(entity["end"], prev_end),
+                    "score": min(entity["score"], prev_score),
                 }
 
                 concat_adj_chemicals[-1] = _chem
 
         for chem in concat_adj_chemicals:
-            chem['name'] = text[chem['start']: chem['end']]
-
+            chem["name"] = text[chem["start"] : chem["end"]]
 
         for idx, chem in enumerate(concat_adj_chemicals):
-            chem['id'] = "E_" + str(idx)
-
+            chem["id"] = "E_" + str(idx)
 
         print(concat_adj_chemicals)
 
         return concat_adj_chemicals
 
 
-
 ChemicalRole = Literal[
-    'metal_source',
-    'linker',
-    'solvent',
-    'modulator',
-    'base',
-    'additive',
-    'other'
+    "metal_source", "linker", "solvent", "modulator", "base", "additive", "other"
 ]
 
 SynthesisType = Literal[
-    'reaction',
-    'cooling',
-    'washing',
-    'activation',
-    'solvent_exchange',
-    'filtering',
-    'other'
+    "reaction",
+    "cooling",
+    "washing",
+    "activation",
+    "solvent_exchange",
+    "filtering",
+    "other",
 ]
 
 StepCondition = Literal[
-    'temperature',
-    'pressure',
-    'duration',
-    'vessel_volume',
-    'stirring_speed',
-    'ramp_rate',
-    'other'
+    "temperature",
+    "pressure",
+    "duration",
+    "vessel_volume",
+    "stirring_speed",
+    "ramp_rate",
+    "other",
 ]
-
-
 
 
 @dataclass
@@ -360,31 +338,53 @@ class LinkingDeps:
 
 
 class ChemicalMeasurement(BaseModel):
-    chemical_id : str = Field(description= "Chemical id tag. For example 'E_0'")
-    quantity_ids : list[str] = Field(description= "Quantity tags that are amounts of THIS chemical. For example ['Q_0', 'Q_1']. Empty if the text gives no amount")
+    chemical_id: str = Field(description="Chemical id tag. For example 'E_0'")
+    quantity_ids: list[str] = Field(
+        description="Quantity tags that are amounts of THIS chemical. For example ['Q_0', 'Q_1']. Empty if the text gives no amount"
+    )
 
-    role: ChemicalRole = Field(description="What the chemical does in this synthesis step")
-    synthesis_type: SynthesisType = Field(description="Which step does this chemical belong to")
+    role: ChemicalRole = Field(
+        description="What the chemical does in this synthesis step"
+    )
+    synthesis_type: SynthesisType = Field(
+        description="Which step does this chemical belong to"
+    )
 
 
 class Condition(BaseModel):
-    quantity_id : str = Field(description="Quantity tag. For example 'Q_4'")
-    condition_type : StepCondition = Field(description="What the quantity describes")
-    synthesis_type : SynthesisType = Field(description="Which step does this condition belong to")
+    quantity_id: str = Field(description="Quantity tag. For example 'Q_4'")
+    condition_type: StepCondition = Field(description="What the quantity describes")
+    synthesis_type: SynthesisType = Field(
+        description="Which step does this condition belong to"
+    )
 
 
 class Product(BaseModel):
-    chemical_id : str | None = Field(description="Tag of the material this synthesis makes. For example 'E_0'")
-    yield_quantity_ids : list[str] = Field(default_factory=list, description="Quantity tags that report the yield of the product, as a percentage, mass or moles. For example ['Q_13', 'Q_14']. Empty if no yield is given")
+    chemical_id: str | None = Field(
+        description="Tag of the material this synthesis makes. For example 'E_0'"
+    )
+    yield_quantity_ids: list[str] = Field(
+        default_factory=list,
+        description="Quantity tags that report the yield of the product, as a percentage, mass or moles. For example ['Q_13', 'Q_14']. Empty if no yield is given",
+    )
+
 
 class ChemicalMeasurementsOutput(BaseModel):
-    is_synthesis_procedure : bool = Field(description="True only if this paragraph describes how a material was made. False for characterisation, crystal data, catalysis, sorption or stability tests")
-    product : Product | None = Field(default=None, description="The material this synthesis makes and its yield. None if this is not a synthesis.")
-    chemical_measurements : list[ChemicalMeasurement] = Field(default_factory= list, description= "Every chemical that takes part in the synthesis. The same chemical used in two steps appears twice.")
-    conditions : list[Condition] = Field(default_factory= list, description= "Every quantity that is a condition (temperature, duration, ...) rather than a chemical amount.")
-
-
-
+    is_synthesis_procedure: bool = Field(
+        description="True only if this paragraph describes how a material was made. False for characterisation, crystal data, catalysis, sorption or stability tests"
+    )
+    product: Product | None = Field(
+        default=None,
+        description="The material this synthesis makes and its yield. None if this is not a synthesis.",
+    )
+    chemical_measurements: list[ChemicalMeasurement] = Field(
+        default_factory=list,
+        description="Every chemical that takes part in the synthesis. The same chemical used in two steps appears twice.",
+    )
+    conditions: list[Condition] = Field(
+        default_factory=list,
+        description="Every quantity that is a condition (temperature, duration, ...) rather than a chemical amount.",
+    )
 
 
 def chemical_measurement_linking_prompt():
@@ -508,7 +508,6 @@ def chemical_measurement_linking_prompt():
     """
 
     return textwrap.dedent(prompt)
-
 
 
 if __name__ == "__main__":
